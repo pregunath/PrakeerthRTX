@@ -1,0 +1,10 @@
+^C:\PRAKEERTHRTX\PRAKEERTHRTX\BUILD\CMAKEFILES\E35A7CDE2BE814032D8B9E8A233833CC\GENERATE.STAMP.RULE
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SC:/PrakeerthRTX/PrakeerthRTX -BC:/PrakeerthRTX/PrakeerthRTX/build --check-stamp-list CMakeFiles/generate.stamp.list --vs-solution-file C:/PrakeerthRTX/PrakeerthRTX/build/PrakeerthRTX.sln
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd

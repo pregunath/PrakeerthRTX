@@ -1,0 +1,4 @@
+C:/PrakeerthRTX/PrakeerthRTX/build/CMakeFiles/PrakeerthRTX.dir
+C:/PrakeerthRTX/PrakeerthRTX/build/CMakeFiles/vulkan_shaders.dir
+C:/PrakeerthRTX/PrakeerthRTX/build/CMakeFiles/ALL_BUILD.dir
+C:/PrakeerthRTX/PrakeerthRTX/build/CMakeFiles/ZERO_CHECK.dir

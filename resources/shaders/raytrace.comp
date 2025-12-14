@@ -1,0 +1,1512 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// storage buffer: uint per pixel (RGBA8 packed into a single uint)
+layout(std430, binding = 0) buffer OutBuf {
+    uint pixels[];
+};
+
+layout(binding = 1) uniform sampler2D posterTex;
+layout(binding = 3) uniform sampler2D monitorTex;
+
+// Accumulation Buffer: float4 per pixel (RGBA32F)
+layout(std430, binding = 2) buffer AccumBuf {
+    vec4 accum[];
+};
+
+// Push constants MUST match the C++ PushConsts exactly (order, types, padding)
+layout(push_constant) uniform Push {
+    int   width;
+    int   height;
+    int   frame_count;
+    int   sample_count; // Replaces pad
+    vec4  cam_origin;
+    vec4  cam_lookat;
+    float cam_vfov_deg;
+    int   offset_x;
+    int   offset_y;
+    int   pad; 
+} pc;
+
+// Constants
+const float PI = 3.14159265359;
+const float INF = 1e9;
+
+// Global Quality Settings (Dynamic LOD)
+int g_max_bounces = 4;
+int g_csg_steps = 64;
+
+// --- SPECTRUM IMPLEMENTATION (Optimized) ---
+const int SPECTRUM_SAMPLES = 12; 
+struct Spectrum {
+    vec4 c0;
+    vec4 c1;
+    vec4 c2;
+};
+
+Spectrum spec_zero() {
+    Spectrum s;
+    s.c0 = vec4(0.0);
+    s.c1 = vec4(0.0);
+    s.c2 = vec4(0.0);
+    return s;
+}
+
+Spectrum spec_const(float v) {
+    Spectrum s;
+    s.c0 = vec4(v);
+    s.c1 = vec4(v);
+    s.c2 = vec4(v);
+    return s;
+}
+
+Spectrum spec_add(Spectrum a, Spectrum b) {
+    Spectrum s;
+    s.c0 = a.c0 + b.c0;
+    s.c1 = a.c1 + b.c1;
+    s.c2 = a.c2 + b.c2;
+    return s;
+}
+
+Spectrum spec_mul(Spectrum a, Spectrum b) {
+    Spectrum s;
+    s.c0 = a.c0 * b.c0;
+    s.c1 = a.c1 * b.c1;
+    s.c2 = a.c2 * b.c2;
+    return s;
+}
+
+Spectrum spec_scale(Spectrum a, float v) {
+    Spectrum s;
+    s.c0 = a.c0 * v;
+    s.c1 = a.c1 * v;
+    s.c2 = a.c2 * v;
+    return s;
+}
+
+Spectrum spec_from_rgb(vec3 rgb) {
+    Spectrum s;
+    // Approximate mapping for 12 samples (360nm to 720nm)
+    // Blue (360-480): Samples 0-3
+    // Green (480-580): Samples 4-7
+    // Red (580-720): Samples 8-11
+    
+    s.c0 = vec4(rgb.z); // Blue
+    s.c1 = vec4(rgb.y); // Green
+    s.c2 = vec4(rgb.x); // Red
+    return s;
+}
+
+vec3 spec_to_rgb(Spectrum s) {
+    // Vectorized conversion
+    // Wavelengths:
+    // c0: 375, 405, 435, 465 (Blue-ish)
+    // c1: 495, 525, 555, 585 (Green-ish)
+    // c2: 615, 645, 675, 705 (Red-ish)
+    
+    // Simplified Gaussian weights for R, G, B channels
+    // These are pre-calculated approximations for performance
+    
+    // Red weights
+    vec4 Rw0 = vec4(0.00, 0.00, 0.00, 0.02);
+    vec4 Rw1 = vec4(0.05, 0.20, 0.60, 0.90);
+    vec4 Rw2 = vec4(1.00, 0.80, 0.30, 0.05);
+    
+    // Green weights
+    vec4 Gw0 = vec4(0.00, 0.05, 0.20, 0.60);
+    vec4 Gw1 = vec4(0.90, 1.00, 0.90, 0.50);
+    vec4 Gw2 = vec4(0.10, 0.00, 0.00, 0.00);
+    
+    // Blue weights
+    vec4 Bw0 = vec4(0.60, 0.90, 1.00, 0.90);
+    vec4 Bw1 = vec4(0.30, 0.05, 0.00, 0.00);
+    vec4 Bw2 = vec4(0.00, 0.00, 0.00, 0.00);
+    
+    float R = dot(s.c0, Rw0) + dot(s.c1, Rw1) + dot(s.c2, Rw2);
+    float G = dot(s.c0, Gw0) + dot(s.c1, Gw1) + dot(s.c2, Gw2);
+    float B = dot(s.c0, Bw0) + dot(s.c1, Bw1) + dot(s.c2, Bw2);
+    
+    // Normalize (approximate factor)
+    return vec3(R, G, B) * 0.05; 
+}
+
+float spec_max(Spectrum s) {
+    float m0 = max(max(s.c0.x, s.c0.y), max(s.c0.z, s.c0.w));
+    float m1 = max(max(s.c1.x, s.c1.y), max(s.c1.z, s.c1.w));
+    float m2 = max(max(s.c2.x, s.c2.y), max(s.c2.z, s.c2.w));
+    return max(max(m0, m1), m2);
+}
+// -------------------------------
+
+// Random number generation
+uint seed;
+uint pcg_hash(uint seed) {
+    uint state = seed * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+float rand() {
+    seed = pcg_hash(seed);
+    return float(seed) / 4294967296.0;
+}
+vec3 random_in_unit_sphere() {
+    for (int i = 0; i < 10; i++) {
+        vec3 p = vec3(rand()*2.0-1.0, rand()*2.0-1.0, rand()*2.0-1.0);
+        if (dot(p,p) < 1.0) return p;
+    }
+    return normalize(vec3(rand()-0.5, rand()-0.5, rand()-0.5));
+}
+vec3 random_unit_vector() {
+    // Optimized Spherical Coordinates method (No rejection loop)
+    float z = rand() * 2.0 - 1.0;
+    float a = rand() * 2.0 * PI;
+    float r = sqrt(1.0 - z * z);
+    float x = r * cos(a);
+    float y = r * sin(a);
+    return vec3(x, y, z);
+}
+
+vec3 random_in_unit_disk() {
+    // Optimized Polar Coordinates method
+    float r = sqrt(rand());
+    float theta = rand() * 2.0 * PI;
+    return vec3(r * cos(theta), r * sin(theta), 0.0);
+}
+
+// Noise Functions
+float hash(vec3 p) {
+    p  = fract( p*0.3183099 + .1 );
+    p *= 17.0;
+    return fract( p.x*p.y*p.z*(p.x+p.y+p.z) );
+}
+
+float noise( in vec3 x ) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f*f*(3.0-2.0*f);
+    return mix(mix(mix( hash(i+vec3(0,0,0)), 
+                        hash(i+vec3(1,0,0)),f.x),
+                   mix( hash(i+vec3(0,1,0)), 
+                        hash(i+vec3(1,1,0)),f.x),f.y),
+               mix(mix( hash(i+vec3(0,0,1)), 
+                        hash(i+vec3(1,0,1)),f.x),
+                   mix( hash(i+vec3(0,1,1)), 
+                        hash(i+vec3(1,1,1)),f.x),f.y),f.z);
+}
+
+float fbm(vec3 x) {
+    float v = 0.0;
+    float a = 0.5;
+    vec3 shift = vec3(100);
+    for (int i = 0; i < 5; ++i) {
+        v += a * noise(x);
+        x = x * 2.0 + shift;
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Materials
+const int MAT_LAMBERTIAN = 0;
+const int MAT_METAL = 1;
+const int MAT_DIELECTRIC = 2;
+const int MAT_DIFFUSE_LIGHT = 3;
+const int MAT_CHECKER = 4;
+const int MAT_TEXTURED_MONITOR = 5;
+
+struct Material {
+    int type;
+    vec3 albedo;
+    float fuzz; // for metal
+    float ref_idx; // for dielectric
+};
+
+struct HitRecord {
+    float t;
+    vec3 p;
+    vec3 normal;
+    bool front_face;
+    int mat_idx;
+    vec2 uv;
+};
+
+// Scene Objects
+// We'll hardcode the scene in hit_world to avoid complex data structures in GLSL
+
+// Intersection Functions
+bool hit_sphere(vec3 center, float radius, vec3 ro, vec3 rd, float t_min, float t_max, inout HitRecord rec, int mat_idx) {
+    vec3 oc = ro - center;
+    float a = dot(rd, rd);
+    float b = 2.0 * dot(oc, rd);
+    float c = dot(oc, oc) - radius * radius;
+    float disc = b*b - 4.0*a*c;
+    if (disc < 0.0) return false;
+    float s = sqrt(disc);
+    float root = (-b - s) / (2.0*a);
+    if (root < t_min || root > t_max) {
+        root = (-b + s) / (2.0*a);
+        if (root < t_min || root > t_max) return false;
+    }
+    rec.t = root;
+    rec.p = ro + rec.t * rd;
+    vec3 outward_normal = (rec.p - center) / radius;
+    rec.front_face = dot(rd, outward_normal) < 0.0;
+    rec.normal = rec.front_face ? outward_normal : -outward_normal;
+    rec.mat_idx = mat_idx;
+    
+    // Optimization: Only calculate UVs if needed (Poster)
+    if (mat_idx == 10) {
+        vec3 p = normalize(rec.p - center);
+        float phi = atan(p.z, p.x);
+        float theta = asin(p.y);
+        rec.uv = vec2(1.0 - (phi + PI) / (2.0 * PI), (theta + PI / 2.0) / PI);
+    } else {
+        rec.uv = vec2(0.0);
+    }
+    
+    return true;
+}
+
+bool hit_triangle(vec3 v0, vec3 v1, vec3 v2, vec3 ro, vec3 rd, float t_min, float t_max, inout HitRecord rec, int mat_idx) {
+    vec3 v0v1 = v1 - v0;
+    vec3 v0v2 = v2 - v0;
+    vec3 pvec = cross(rd, v0v2);
+    float det = dot(v0v1, pvec);
+
+    if (abs(det) < 1e-8) return false;
+    float invDet = 1.0 / det;
+
+    vec3 tvec = ro - v0;
+    float u = dot(tvec, pvec) * invDet;
+    if (u < 0.0 || u > 1.0) return false;
+
+    vec3 qvec = cross(tvec, v0v1);
+    float v = dot(rd, qvec) * invDet;
+    if (v < 0.0 || u + v > 1.0) return false;
+
+    float t = dot(v0v2, qvec) * invDet;
+    if (t < t_min || t > t_max) return false;
+
+    rec.t = t;
+    rec.p = ro + t * rd;
+    vec3 normal = normalize(cross(v0v1, v0v2));
+    rec.front_face = dot(rd, normal) < 0.0;
+    rec.normal = rec.front_face ? normal : -normal;
+    rec.mat_idx = mat_idx;
+    rec.uv = vec2(u, v);
+    return true;
+}
+
+bool hit_quad(vec3 Q, vec3 u, vec3 v, vec3 ro, vec3 rd, float t_min, float t_max, inout HitRecord rec, int mat_idx) {
+    vec3 n = cross(u, v);
+    vec3 normal = normalize(n);
+    float D = dot(n, Q);
+    float w = dot(n, Q - ro) / dot(n, rd); // t = (D - n.ro) / n.rd ? No, plane eq is dot(n, P) = D.
+    // Standard ray-plane intersection: t = (Q - ro) . n / (rd . n)
+    float denom = dot(n, rd);
+    if (abs(denom) < 1e-4) return false;
+    
+    float t = dot(n, Q - ro) / denom;
+    if (t < t_min || t > t_max) return false;
+    
+    vec3 intersection = ro + t * rd;
+    vec3 planar_hitpt_vector = intersection - Q;
+    vec3 w_vec = n / dot(n, n);
+    float alpha = dot(w_vec, cross(planar_hitpt_vector, v));
+    float beta = dot(w_vec, cross(u, planar_hitpt_vector));
+    
+    if (alpha < 0.0 || alpha > 1.0 || beta < 0.0 || beta > 1.0) return false;
+    
+    rec.t = t;
+    rec.p = intersection;
+    rec.front_face = dot(rd, normal) < 0.0;
+    rec.normal = rec.front_face ? normal : -normal;
+    rec.mat_idx = mat_idx;
+    rec.uv = vec2(alpha, beta);
+    return true;
+}
+
+bool hit_cylinder(vec3 center, float radius, float y_min, float y_max, vec3 ro, vec3 rd, float t_min, float t_max, inout HitRecord rec, int mat_idx) {
+    vec3 oc = ro - center;
+    float a = rd.x * rd.x + rd.z * rd.z;
+    float b = 2.0 * (oc.x * rd.x + oc.z * rd.z);
+    float c = oc.x * oc.x + oc.z * oc.z - radius * radius;
+    float disc = b*b - 4.0*a*c;
+    if (disc < 0.0) return false;
+    float s = sqrt(disc);
+    float root = (-b - s) / (2.0*a);
+    
+    bool hit = false;
+    float t = root;
+    
+    if (t > t_min && t < t_max) {
+        float y = ro.y + t * rd.y;
+        if (y >= y_min && y <= y_max) hit = true;
+    }
+    
+    if (!hit) {
+        root = (-b + s) / (2.0*a);
+        t = root;
+        if (t > t_min && t < t_max) {
+            float y = ro.y + t * rd.y;
+            if (y >= y_min && y <= y_max) hit = true;
+        }
+    }
+    
+    if (hit) {
+        rec.t = t;
+        rec.p = ro + t * rd;
+        rec.normal = normalize(vec3(rec.p.x - center.x, 0.0, rec.p.z - center.z));
+        rec.front_face = dot(rd, rec.normal) < 0.0;
+        if (!rec.front_face) rec.normal = -rec.normal;
+        rec.mat_idx = mat_idx;
+        float phi = atan(rec.normal.z, rec.normal.x);
+        rec.uv = vec2((phi + PI) / (2.0 * PI), (rec.p.y - y_min) / (y_max - y_min));
+        return true;
+    }
+    return false;
+}
+
+// Materials Array (Simulated)
+Material get_material(int idx) {
+    Material m;
+    // Defaults
+    m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.5); m.fuzz = 0.0; m.ref_idx = 1.0;
+    
+    switch(idx) {
+        case 0: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.23, 0.24, 0.26); break; // Wall Gray
+        case 1: m.type = MAT_DIFFUSE_LIGHT; m.albedo = vec3(2.0, 15.0, 2.0); break; // LED Strip 1 (Green)
+        case 2: m.type = MAT_DIFFUSE_LIGHT; m.albedo = vec3(2.0, 15.0, 2.0); break; // LED Strip 2 (Green)
+        case 3: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.32, 0.33, 0.35); break; // Platform
+        case 4: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.4, 0.2, 0.1); break; // Desk Wood
+        case 5: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.1, 0.1, 0.1); break; // Chair Metal/Plastic
+        case 6: m.type = MAT_DIELECTRIC; m.ref_idx = 1.33; break; // Water Bottle Body
+        case 7: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.1, 0.1, 0.8); break; // Bottle Cap
+        case 10: m.type = MAT_TEXTURED_MONITOR; break; // Monitor Screen
+        case 13: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.05, 0.05, 0.05); break; // Black Plastic/Metal
+        case 14: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.2, 0.2, 0.2); break; // Keys (Dark Grey)
+        case 15: m.type = MAT_DIFFUSE_LIGHT; m.albedo = vec3(4.0, 0.2, 2.0); break; // Neon Pink
+        case 16: m.type = MAT_DIFFUSE_LIGHT; m.albedo = vec3(0.2, 2.0, 5.0); break; // Neon Blue
+        case 17: m.type = MAT_DIFFUSE_LIGHT; m.albedo = vec3(5.0, 1.5, 0.2); break; // Neon Orange
+        case 18: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.1, 0.1, 0.8); break; // Book Blue
+        case 19: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.1, 0.8, 0.1); break; // Book Green
+        case 20: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.8, 0.1, 0.1); break; // Book Red
+        case 21: m.type = MAT_METAL; m.albedo = vec3(0.8, 0.6, 0.2); m.fuzz = 0.1; break; // Gold Symbol
+        case 22: m.type = MAT_LAMBERTIAN; m.albedo = vec3(0.05); break; // Mouse Body (Darker)
+        case 23: m.type = MAT_METAL; m.albedo = vec3(0.5); m.fuzz = 0.3; break; // Mouse Wheel
+        case 24: m.type = MAT_CHECKER; m.albedo = vec3(0.0); break; // Checkerboard
+        case 25: m.type = MAT_DIELECTRIC; m.ref_idx = 1.5; break; // Window Glass
+        case 26: m.type = MAT_DIFFUSE_LIGHT; m.albedo = vec3(20.0, 2.0, 40.0); break; // Neon Purple (Bright)
+        case 27: m.type = MAT_METAL; m.albedo = vec3(0.8, 0.8, 0.8); m.fuzz = 0.0; break; // Silver/Chrome
+    }
+    
+    return m;
+}
+
+// Light definitions for NEE
+struct QuadLight {
+    vec3 Q, u, v;
+    vec3 emission;
+    vec3 normal;
+    float area;
+};
+
+QuadLight get_light(int i) {
+    float room_size = 8.0;
+    QuadLight l;
+    if (i == 0) { // LED Strip 1
+        l.Q = vec3(-6.0, room_size-0.05, -3.0);
+        l.u = vec3(12.0,0,0);
+        l.v = vec3(0,0,0.5);
+        l.emission = vec3(2.0, 15.0, 2.0);
+        l.normal = vec3(0,-1,0);
+        l.area = 6.0;
+    } else if (i == 1) { // LED Strip 2
+        l.Q = vec3(-6.0, room_size-0.05, 3.0);
+        l.u = vec3(12.0,0,0);
+        l.v = vec3(0,0,0.5);
+        l.emission = vec3(2.0, 15.0, 2.0);
+        l.normal = vec3(0,-1,0);
+        l.area = 6.0;
+    } else { // Exterior Light
+        float win_w=3.0, win_h=2.0, win_cy=3.0;
+        float win_y0 = win_cy - win_h*0.5;
+        float win_x0 = -win_w*0.5;
+        l.Q = vec3(win_x0,win_y0,room_size+0.25);
+        l.u = vec3(win_w,0,0);
+        l.v = vec3(0,win_h,0);
+        l.emission = vec3(20.0, 20.0, 20.0);
+        l.normal = vec3(0,0,-1);
+        l.area = 6.0;
+    }
+    return l;
+}
+
+// Helper for Box (Optimized Slab Method)
+bool hit_box(vec3 p_min, vec3 p_max, vec3 ro, vec3 rd, float t_min, float t_max, inout HitRecord rec, int mat_idx) {
+    vec3 invD = 1.0 / rd;
+    vec3 t0 = (p_min - ro) * invD;
+    vec3 t1 = (p_max - ro) * invD;
+    vec3 tsmaller = min(t0, t1);
+    vec3 tbigger  = max(t0, t1);
+    float tmin = max(t_min, max(tsmaller.x, max(tsmaller.y, tsmaller.z)));
+    float tmax = min(t_max, min(tbigger.x, min(tbigger.y, tbigger.z)));
+    
+    if (tmin >= tmax) return false;
+    
+    rec.t = tmin;
+    rec.p = ro + tmin * rd;
+    rec.mat_idx = mat_idx;
+    
+    // Normal
+    vec3 c = (p_min + p_max) * 0.5;
+    vec3 p = rec.p - c;
+    vec3 d = (p_max - p_min) * 0.5;
+    vec3 dists = abs(p) / d;
+    
+    rec.normal = vec3(0.0);
+    if (dists.x > dists.y && dists.x > dists.z) rec.normal = vec3(sign(p.x), 0, 0);
+    else if (dists.y > dists.z) rec.normal = vec3(0, sign(p.y), 0);
+    else rec.normal = vec3(0, 0, sign(p.z));
+    
+    rec.front_face = dot(rd, rec.normal) < 0.0;
+    if (!rec.front_face) rec.normal = -rec.normal;
+    
+    // UVs
+    vec3 local = rec.p - p_min;
+    vec3 size = p_max - p_min;
+    if (abs(rec.normal.x) > 0.5) rec.uv = vec2(local.z/size.z, local.y/size.y);
+    else if (abs(rec.normal.y) > 0.5) rec.uv = vec2(local.x/size.x, local.z/size.z);
+    else rec.uv = vec2(local.x/size.x, local.y/size.y);
+    
+    return true;
+}
+
+// Helper for Rotated Box (around Y axis)
+bool hit_rotated_box(vec3 center, vec3 size, float angle_deg, vec3 ro, vec3 rd, float t_min, float t_max, inout HitRecord rec, int mat_idx) {
+    bool hit = false;
+    float closest = t_max;
+    HitRecord temp;
+    
+    float rad = radians(angle_deg);
+    float c = cos(rad);
+    float s = sin(rad);
+    
+    vec3 u = vec3(size.x * c, 0, -size.x * s);
+    vec3 v = vec3(0, size.y, 0);
+    vec3 w = vec3(size.z * s, 0, size.z * c);
+    
+    vec3 p0 = center - 0.5*u - 0.5*v - 0.5*w; // Bottom-Left-Back corner
+    
+    // Front Face (defined by u, v, at p0 + w)
+    if (hit_quad(p0 + w, u, v, ro, rd, t_min, closest, temp, mat_idx)) { hit=true; closest=temp.t; rec=temp; }
+    // Back Face (defined by -u, v, at p0 + u)
+    if (hit_quad(p0 + u, -u, v, ro, rd, t_min, closest, temp, mat_idx)) { hit=true; closest=temp.t; rec=temp; }
+    // Right Face (defined by w, v, at p0 + u)
+    if (hit_quad(p0 + u, w, v, ro, rd, t_min, closest, temp, mat_idx)) { hit=true; closest=temp.t; rec=temp; }
+    // Left Face (defined by -w, v, at p0 + w)
+    if (hit_quad(p0 + w, -w, v, ro, rd, t_min, closest, temp, mat_idx)) { hit=true; closest=temp.t; rec=temp; }
+    // Top Face (defined by u, w, at p0 + v)
+    if (hit_quad(p0 + v, u, w, ro, rd, t_min, closest, temp, mat_idx)) { hit=true; closest=temp.t; rec=temp; }
+    // Bottom Face (defined by u, -w, at p0 + w) -- wait, standard is u, w at p0?
+    // Let's just use the vectors:
+    // Bottom: p0, u, w
+    if (hit_quad(p0, u, w, ro, rd, t_min, closest, temp, mat_idx)) { hit=true; closest=temp.t; rec=temp; }
+    
+    return hit;
+}
+
+bool hit_aabb(vec3 min_p, vec3 max_p, vec3 ro, vec3 rd, float t_min, float t_max) {
+    vec3 invD = 1.0 / rd;
+    vec3 t0 = (min_p - ro) * invD;
+    vec3 t1 = (max_p - ro) * invD;
+    
+    vec3 tsmaller = min(t0, t1);
+    vec3 tbigger  = max(t0, t1);
+    
+    t_min = max(t_min, max(tsmaller.x, max(tsmaller.y, tsmaller.z)));
+    t_max = min(t_max, min(tbigger.x, min(tbigger.y, tbigger.z)));
+    
+    return t_min < t_max;
+}
+
+// --- CSG / SDF Functions ---
+float sdSphere(vec3 p, float s) {
+  return length(p)-s;
+}
+float sdBox(vec3 p, vec3 b) {
+  vec3 q = abs(p) - b;
+  return length(max(q,0.0)) + min(max(q.x,max(q.y,q.z)),0.0);
+}
+float opUnion(float d1, float d2) { return min(d1,d2); }
+float opSubtraction(float d1, float d2) { return max(-d1,d2); }
+float opIntersection(float d1, float d2) { return max(d1,d2); }
+
+// --- 2D SDFs for Text ---
+float sdBox2D(vec2 p, vec2 b) {
+    vec2 d = abs(p)-b;
+    return length(max(d,0.0)) + min(max(d.x,d.y),0.0);
+}
+float sdSegment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p-a, ba = b-a;
+    float h = clamp( dot(pa,ba)/dot(ba,ba), 0.0, 1.0 );
+    return length( pa - ba*h );
+}
+
+float get_pkrtx_mask(vec2 uv) {
+    // UV is 0..1. Text is "PKRTX"
+    // Map to 5 cells
+    float x_scaled = uv.x * 5.0;
+    int char_idx = int(x_scaled);
+    vec2 p = vec2(fract(x_scaled), uv.y) - 0.5; // Center at 0,0 in cell
+    
+    float d = 1.0;
+    float thickness = 0.08; // Bold font
+    
+    if (char_idx == 0) { // P
+        d = sdBox2D(p - vec2(-0.2, 0.0), vec2(0.08, 0.4)); // Vertical
+        d = min(d, sdBox2D(p - vec2(0.05, 0.32), vec2(0.2, 0.08))); // Top
+        d = min(d, sdBox2D(p - vec2(0.05, 0.0), vec2(0.2, 0.08))); // Middle
+        d = min(d, sdBox2D(p - vec2(0.2, 0.16), vec2(0.08, 0.24))); // Right Loop
+    } else if (char_idx == 1) { // K
+        d = sdBox2D(p - vec2(-0.2, 0.0), vec2(0.08, 0.4)); // Vertical
+        d = min(d, sdSegment(p, vec2(-0.1, 0.0), vec2(0.3, 0.4)) - thickness); // Up diag
+        d = min(d, sdSegment(p, vec2(-0.1, 0.0), vec2(0.3, -0.4)) - thickness); // Down diag
+    } else if (char_idx == 2) { // R
+        d = sdBox2D(p - vec2(-0.2, 0.0), vec2(0.08, 0.4)); // Vertical
+        d = min(d, sdBox2D(p - vec2(0.05, 0.32), vec2(0.2, 0.08))); // Top
+        d = min(d, sdBox2D(p - vec2(0.05, 0.0), vec2(0.2, 0.08))); // Middle
+        d = min(d, sdBox2D(p - vec2(0.2, 0.16), vec2(0.08, 0.24))); // Right Loop
+        d = min(d, sdSegment(p, vec2(-0.05, 0.0), vec2(0.3, -0.4)) - thickness); // Leg
+    } else if (char_idx == 3) { // T
+        d = sdBox2D(p - vec2(0.0, 0.32), vec2(0.35, 0.08)); // Top
+        d = min(d, sdBox2D(p - vec2(0.0, -0.05), vec2(0.08, 0.45))); // Vertical
+    } else if (char_idx == 4) { // X
+        d = sdSegment(p, vec2(-0.3, -0.4), vec2(0.3, 0.4)) - thickness;
+        d = min(d, sdSegment(p, vec2(-0.3, 0.4), vec2(0.3, -0.4)) - thickness);
+    }
+    
+    return step(d, 0.0); // 1.0 if inside, 0.0 if outside
+}
+
+// Custom Sculpture Map
+float map_sculpture(vec3 p) {
+    // Local space: Center at (0,0,0) - Transformation handled in hit_csg
+    vec3 q = p;
+
+    // Shape A: Box
+    float dBox = sdBox(q, vec3(0.8));
+    
+    // Shape B: Sphere
+    float dSphere = sdSphere(q, 1.0);
+    
+    // Base Shape: Intersection of Box and Sphere
+    float dBase = opIntersection(dBox, dSphere);
+    
+    // Cylinders for subtraction (Holes) - Radius 0.5
+    float dCyl1 = length(q.xz) - 0.5;
+    float dCyl2 = length(q.xy) - 0.5;
+    float dCyl3 = length(q.yz) - 0.5;
+    float dHoles = min(dCyl1, min(dCyl2, dCyl3)); // Union of cylinders
+
+    // Outer Shell: Base - Holes
+    float dOuter = opSubtraction(dHoles, dBase);
+
+    // Inner Filling: Base & Smaller Cylinders (Radius 0.4)
+    // This creates a neon core inside the holes
+    float dCyl1_in = length(q.xz) - 0.4;
+    float dCyl2_in = length(q.xy) - 0.4;
+    float dCyl3_in = length(q.yz) - 0.4;
+    float dFillingCyls = min(dCyl1_in, min(dCyl2_in, dCyl3_in));
+    
+    float dInner = opIntersection(dBase, dFillingCyls);
+    
+    // Result is Union of Outer Shell and Inner Filling
+    return min(dOuter, dInner);
+}
+
+// Ray Marching for CSG
+bool hit_csg(vec3 center, vec3 ro, vec3 rd, float t_min, float t_max, inout HitRecord rec, int mat_idx) {
+    // Transform ray to local space of sculpture
+    vec3 local_ro = ro - center;
+    vec3 local_rd = rd;
+    
+    float c = cos(0.785); float s = sin(0.785);
+    mat2 rot = mat2(c, -s, s, c);
+    
+    // Apply same rotations as original map_sculpture to the RAY
+    local_ro.xz = rot * local_ro.xz;
+    local_rd.xz = rot * local_rd.xz;
+    
+    local_ro.xy = rot * local_ro.xy;
+    local_rd.xy = rot * local_rd.xy;
+
+    // Analytic Sphere Check (Optimization)
+    // The sculpture is strictly contained within a sphere of radius 1.2 (Box 0.8 + corners)
+    // Actually, it's intersection(Box(0.8), Sphere(1.0)), so it's contained in Sphere(1.0).
+    // We check against Sphere(1.0) in local space (centered at 0,0,0).
+    float sphere_b = dot(local_ro, local_rd);
+    float sphere_c = dot(local_ro, local_ro) - 1.0; // radius^2 = 1.0
+    
+    // Discriminant check
+    float disc = sphere_b*sphere_b - sphere_c;
+    if (disc < 0.0) return false; // Ray misses sphere entirely
+
+    float sqrt_disc = sqrt(disc);
+    float t_entry = -sphere_b - sqrt_disc;
+    float t_exit = -sphere_b + sqrt_disc;
+
+    // Clamp the marching range to the intersection of [t_min, t_max] and [t_entry, t_exit]
+    float t_start = max(t_min, t_entry);
+    float t_end = min(t_max, t_exit);
+
+    if (t_start >= t_end) return false;
+
+    float t = t_start;
+    for(int i=0; i<g_csg_steps; i++) {
+        vec3 p = local_ro + t*local_rd;
+        float d = map_sculpture(p);
+        if(d < 0.001) {
+            rec.t = t;
+            rec.p = ro + t * rd; // World space intersection
+            
+            // Determine Material: Outer (Gold) or Inner (Neon Purple)
+            // Re-evaluate inner distance to check if we hit the core
+            vec3 q = p;
+            float dBox = sdBox(q, vec3(0.8));
+            float dSphere = sdSphere(q, 1.0);
+            float dBase = opIntersection(dBox, dSphere);
+            float dCyl1_in = length(q.xz) - 0.4;
+            float dCyl2_in = length(q.xy) - 0.4;
+            float dCyl3_in = length(q.yz) - 0.4;
+            float dFillingCyls = min(dCyl1_in, min(dCyl2_in, dCyl3_in));
+            float dInner = opIntersection(dBase, dFillingCyls);
+            
+            if (dInner < 0.002) {
+                rec.mat_idx = 26; // Neon Purple
+            } else {
+                rec.mat_idx = 21; // Gold
+            }
+            
+            // Normal calculation (gradient in local space)
+            vec2 e = vec2(0.001, 0.0);
+            vec3 n_local = vec3(
+                map_sculpture(p+e.xyy) - map_sculpture(p-e.xyy),
+                map_sculpture(p+e.yxy) - map_sculpture(p-e.yxy),
+                map_sculpture(p+e.yyx) - map_sculpture(p-e.yyx)
+            );
+            n_local = normalize(n_local);
+            
+            // Transform normal back to world space
+            // Inverse order of rotations with inverse matrices
+            mat2 inv_rot = mat2(c, s, -s, c);
+            
+            vec3 n_world = n_local;
+            n_world.xy = inv_rot * n_world.xy;
+            n_world.xz = inv_rot * n_world.xz;
+            
+            rec.normal = normalize(n_world);
+            rec.front_face = dot(rd, rec.normal) < 0.0;
+            if(!rec.front_face) rec.normal = -rec.normal;
+            
+            // Simple UV projection
+            rec.uv = vec2(atan(n_local.z, n_local.x), acos(n_local.y));
+            return true;
+        }
+        t += d;
+        if(t > t_end) break;
+    }
+    return false;
+}
+
+bool hit_world(vec3 ro, vec3 rd, float t_min, float t_max, out HitRecord rec) {
+    HitRecord temp_rec;
+    bool hit_anything = false;
+    float closest_so_far = t_max;
+    
+    // Room Shell (Material 0)
+    float room_size = 8.0;
+    // Floor
+    if (hit_quad(vec3(-room_size,0,-room_size), vec3(2*room_size,0,0), vec3(0,0,2*room_size), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    // Ceiling
+    if (hit_quad(vec3(-room_size,room_size,-room_size), vec3(2*room_size,0,0), vec3(0,0,2*room_size), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    
+    // PKRTX Logo on Roof (Material 30)
+    // Centered at (0, 8.01, 0), Size 15x3
+    // Flip U vector (-15) to fix mirroring. Normal points UP.
+    if (hit_quad(vec3(7.5, 8.01, -1.5), vec3(-15.0, 0, 0), vec3(0, 0, 3.0), ro, rd, t_min, closest_so_far, temp_rec, 30)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+    // Back Wall (Windowed)
+    if (hit_aabb(vec3(-8.0, 0.0, -8.1), vec3(8.0, 8.0, -7.9), ro, rd, t_min, closest_so_far)) {
+        // Bottom
+        if (hit_quad(vec3(-8,0,-8), vec3(0,1.5,0), vec3(16,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Top
+        if (hit_quad(vec3(-8,6.5,-8), vec3(0,1.5,0), vec3(16,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Left Pillar
+        if (hit_quad(vec3(-8,1.5,-8), vec3(0,5,0), vec3(2,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Right Pillar
+        if (hit_quad(vec3(6,1.5,-8), vec3(0,5,0), vec3(2,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Glass
+        if (hit_quad(vec3(-6,1.5,-8), vec3(0,5,0), vec3(12,0,0), ro, rd, t_min, closest_so_far, temp_rec, 25)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    }
+
+    // Left Wall (Solid - Wall Art)
+    if (hit_quad(vec3(-room_size,0,-room_size), vec3(0,room_size,0), vec3(0,0,2*room_size), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    
+    // Right Wall (Windowed)
+    if (hit_aabb(vec3(7.9, 0.0, -8.0), vec3(8.1, 8.0, 8.0), ro, rd, t_min, closest_so_far)) {
+        // Bottom
+        if (hit_quad(vec3(8,0,-8), vec3(0,1.5,0), vec3(0,0,16), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Top
+        if (hit_quad(vec3(8,6.5,-8), vec3(0,1.5,0), vec3(0,0,16), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Back Pillar
+        if (hit_quad(vec3(8,1.5,-8), vec3(0,5,0), vec3(0,0,2), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Front Pillar
+        if (hit_quad(vec3(8,1.5,6), vec3(0,5,0), vec3(0,0,2), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Glass
+        if (hit_quad(vec3(8,1.5,-6), vec3(0,5,0), vec3(0,0,12), ro, rd, t_min, closest_so_far, temp_rec, 25)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    }
+    
+    // Front Wall (Windowed)
+    if (hit_aabb(vec3(-8.0, 0.0, 7.9), vec3(8.0, 8.0, 8.1), ro, rd, t_min, closest_so_far)) {
+        // Bottom
+        if (hit_quad(vec3(-8,0,8), vec3(16,0,0), vec3(0,1.5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Top
+        if (hit_quad(vec3(-8,6.5,8), vec3(16,0,0), vec3(0,1.5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Left Pillar
+        if (hit_quad(vec3(-8,1.5,8), vec3(2,0,0), vec3(0,5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Right Pillar
+        if (hit_quad(vec3(6,1.5,8), vec3(2,0,0), vec3(0,5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Glass
+        if (hit_quad(vec3(-6,1.5,8), vec3(12,0,0), vec3(0,5,0), ro, rd, t_min, closest_so_far, temp_rec, 25)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    }
+
+    // Lights
+    // LED Strip 1 (Material 1)
+    if (hit_quad(vec3(-6.0, room_size-0.05, -3.0), vec3(12.0,0,0), vec3(0,0,0.5), ro, rd, t_min, closest_so_far, temp_rec, 1)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    // LED Strip 2 (Material 2)
+    if (hit_quad(vec3(-6.0, room_size-0.05, 3.0), vec3(12.0,0,0), vec3(0,0,0.5), ro, rd, t_min, closest_so_far, temp_rec, 2)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+    // Objects
+    
+    // Desk (Material 4) - Group Bounding Box Check
+    if (hit_aabb(vec3(-2.0, 0.0, 1.0), vec3(2.0, 1.25, 3.0), ro, rd, t_min, closest_so_far)) {
+        // Tabletop: Center(0, 1.2, 2.0), Size(4.0, 0.1, 2.0)
+        if (hit_box(vec3(-2.0, 1.15, 1.0), vec3(2.0, 1.25, 3.0), ro, rd, t_min, closest_so_far, temp_rec, 4)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Legs
+        if (hit_box(vec3(-1.9, 0.0, 1.1), vec3(-1.7, 1.15, 1.3), ro, rd, t_min, closest_so_far, temp_rec, 4)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(1.7, 0.0, 1.1), vec3(1.9, 1.15, 1.3), ro, rd, t_min, closest_so_far, temp_rec, 4)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(-1.9, 0.0, 2.7), vec3(-1.7, 1.15, 2.9), ro, rd, t_min, closest_so_far, temp_rec, 4)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(1.7, 0.0, 2.7), vec3(1.9, 1.15, 2.9), ro, rd, t_min, closest_so_far, temp_rec, 4)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    }
+    
+    // Chair (Material 5) - Group Bounding Box Check
+    if (hit_aabb(vec3(-0.5, 0.0, -0.5), vec3(0.5, 1.5, 0.5), ro, rd, t_min, closest_so_far)) {
+        // Seat: Center(0, 0.7, 0.0), Size(1.0, 0.1, 1.0)
+        if (hit_box(vec3(-0.5, 0.65, -0.5), vec3(0.5, 0.75, 0.5), ro, rd, t_min, closest_so_far, temp_rec, 5)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Backrest
+        if (hit_box(vec3(-0.5, 0.75, -0.5), vec3(0.5, 1.5, -0.4), ro, rd, t_min, closest_so_far, temp_rec, 5)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Legs
+        if (hit_box(vec3(-0.45, 0.0, -0.45), vec3(-0.35, 0.65, -0.35), ro, rd, t_min, closest_so_far, temp_rec, 5)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(0.35, 0.0, -0.45), vec3(0.45, 0.65, -0.35), ro, rd, t_min, closest_so_far, temp_rec, 5)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(-0.45, 0.0, 0.35), vec3(-0.35, 0.65, 0.45), ro, rd, t_min, closest_so_far, temp_rec, 5)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(0.35, 0.0, 0.35), vec3(0.45, 0.65, 0.45), ro, rd, t_min, closest_so_far, temp_rec, 5)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    }
+    
+    // Water Bottle (Material 6 Body, 7 Cap)
+    // On Desk at y=1.25. Radius 0.1, Height 0.4
+    if (hit_cylinder(vec3(1.2, 0.0, 2.0), 0.1, 1.25, 1.65, ro, rd, t_min, closest_so_far, temp_rec, 6)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    // Cap
+    if (hit_cylinder(vec3(1.2, 0.0, 2.0), 0.03, 1.65, 1.7, ro, rd, t_min, closest_so_far, temp_rec, 7)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+    // Computer Setup - Group Bounding Box Check
+    if (hit_aabb(vec3(-2.0, 1.2, 1.5), vec3(1.0, 2.2, 3.0), ro, rd, t_min, closest_so_far)) {
+        // Monitor Stand (Material 13)
+        if (hit_box(vec3(-0.15, 1.25, 2.6), vec3(0.15, 1.5, 2.7), ro, rd, t_min, closest_so_far, temp_rec, 13)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Monitor Panel (Material 13)
+        if (hit_box(vec3(-0.8, 1.5, 2.65), vec3(0.8, 2.1, 2.75), ro, rd, t_min, closest_so_far, temp_rec, 13)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Monitor Screen (Material 10 - Neon City)
+        // Quad facing -Z (towards camera)
+        if (hit_quad(vec3(-0.75, 1.55, 2.64), vec3(1.5, 0, 0), vec3(0, 0.5, 0), ro, rd, t_min, closest_so_far, temp_rec, 10)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        
+        // PC Case (Material 13)
+        if (hit_box(vec3(-1.8, 1.25, 2.2), vec3(-1.3, 1.85, 2.8), ro, rd, t_min, closest_so_far, temp_rec, 13)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // PC Power Button (Material 1 - Green LED)
+        if (hit_sphere(vec3(-1.55, 1.75, 2.19), 0.02, ro, rd, t_min, closest_so_far, temp_rec, 1)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+        // Keyboard (Material 13)
+        if (hit_box(vec3(-0.6, 1.25, 1.8), vec3(0.6, 1.28, 2.2), ro, rd, t_min, closest_so_far, temp_rec, 13)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        
+        // Keys (Material 14)
+        // Main Block Rows
+        if (hit_box(vec3(-0.55, 1.28, 1.85), vec3(0.25, 1.30, 1.91), ro, rd, t_min, closest_so_far, temp_rec, 14)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(-0.55, 1.28, 1.93), vec3(0.25, 1.30, 1.99), ro, rd, t_min, closest_so_far, temp_rec, 14)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(-0.55, 1.28, 2.01), vec3(0.25, 1.30, 2.07), ro, rd, t_min, closest_so_far, temp_rec, 14)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        if (hit_box(vec3(-0.55, 1.28, 2.09), vec3(0.25, 1.30, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 14)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Numpad/Nav Block
+        if (hit_box(vec3(0.3, 1.28, 1.85), vec3(0.55, 1.30, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 14)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+        // Mouse (Material 22 Body, 23 Wheel)
+        // Body: Rounded feel by using a main box
+        if (hit_box(vec3(0.7, 1.25, 1.9), vec3(0.9, 1.29, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 22)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Scroll Wheel
+        if (hit_box(vec3(0.78, 1.28, 1.92), vec3(0.82, 1.30, 1.98), ro, rd, t_min, closest_so_far, temp_rec, 23)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+        // Books Stack (Materials 18, 19, 20)
+        // Position: Left of keyboard, x approx -1.5
+        // Book 1 (Blue)
+        if (hit_box(vec3(-1.2, 1.25, 1.8), vec3(-0.8, 1.29, 2.2), ro, rd, t_min, closest_so_far, temp_rec, 18)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Book 2 (Green) - slightly offset
+        if (hit_box(vec3(-1.22, 1.29, 1.82), vec3(-0.82, 1.33, 2.18), ro, rd, t_min, closest_so_far, temp_rec, 19)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        // Book 3 (Red) - slightly offset other way
+        if (hit_box(vec3(-1.18, 1.33, 1.85), vec3(-0.78, 1.37, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 20)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+        
+        // Symbol on top book (Gold - Material 21)
+        // Simple geometric symbol: A small cylinder (coin/medallion)
+        if (hit_cylinder(vec3(-0.98, 1.37, 2.0), 0.08, 1.37, 1.38, ro, rd, t_min, closest_so_far, temp_rec, 21)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    }
+
+    // Wall Art
+    
+    // Left Wall: Neon Wave Slats (Material 15)
+    // Bounding Box for the art piece
+    if (hit_aabb(vec3(-8.0, 2.0, -2.5), vec3(-7.0, 4.5, 2.5), ro, rd, t_min, closest_so_far)) {
+        // Optimized: 15 Slats along Z, split into 4 segments along Y (was 8)
+        for(int i=0; i<15; i++) {
+            float z_center = -2.0 + float(i) * 0.3;
+            for(int j=0; j<4; j++) {
+                float y_bottom = 2.0 + float(j) * 0.6;
+                float y_top = y_bottom + 0.55;
+                
+                // Calculate wave depth
+                float wave = sin(z_center * 2.0 + y_bottom * 3.0) * 0.3 + 
+                             sin(z_center * 5.0 - y_bottom * 2.0) * 0.1 + 0.4;
+                
+                float x_depth = -7.95 + wave;
+                
+                if (hit_box(vec3(-8.0, y_bottom, z_center), vec3(x_depth, y_top, z_center + 0.2), ro, rd, t_min, closest_so_far, temp_rec, 15)) {
+                    hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec;
+                }
+            }
+        }
+    }
+
+    // New Spheres in Corners
+    // Front Left: Neon Orange
+    if (hit_sphere(vec3(-6.0, 1.0, 6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 17)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    // Front Right: Poster Texture
+    if (hit_sphere(vec3(6.0, 1.0, 6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 10)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    // Back Left: Fluid Art
+    if (hit_sphere(vec3(-6.0, 1.0, -6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 16)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    // Back Right: Checkerboard
+    if (hit_sphere(vec3(6.0, 1.0, -6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 24)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+    // Metallic Balls in Open Space
+    // Left: Gold
+    if (hit_sphere(vec3(-2.5, 1.0, -1.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 21)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+    // Right: Silver
+    if (hit_sphere(vec3(2.5, 1.0, -1.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 27)) { hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec; }
+
+    // CSG Sculptures (4 Corners)
+    // Bounding Box Radius ~1.2
+    
+    // 1. Front Left (-5, 6.5, 5)
+    if (hit_aabb(vec3(-6.2, 5.3, 3.8), vec3(-3.8, 7.7, 6.2), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(-5.0, 6.5, 5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) {
+            hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec;
+        }
+    }
+    // 2. Front Right (5, 6.5, 5)
+    if (hit_aabb(vec3(3.8, 5.3, 3.8), vec3(6.2, 7.7, 6.2), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(5.0, 6.5, 5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) {
+            hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec;
+        }
+    }
+    // 3. Back Left (-5, 6.5, -5)
+    if (hit_aabb(vec3(-6.2, 5.3, -6.2), vec3(-3.8, 7.7, -3.8), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(-5.0, 6.5, -5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) {
+            hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec;
+        }
+    }
+    // 4. Back Right (5, 6.5, -5)
+    if (hit_aabb(vec3(3.8, 5.3, -6.2), vec3(6.2, 7.7, -3.8), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(5.0, 6.5, -5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) {
+            hit_anything = true; closest_so_far = temp_rec.t; rec = temp_rec;
+        }
+    }
+   
+    return hit_anything;
+}
+
+// Optimized Shadow Ray Function (Returns true on ANY hit)
+bool hit_world_shadow(vec3 ro, vec3 rd, float t_min, float t_max) {
+    HitRecord temp_rec;
+    float closest_so_far = t_max;
+    
+    // Room Shell (Material 0)
+    float room_size = 8.0;
+    // Floor
+    if (hit_quad(vec3(-room_size,0,-room_size), vec3(2*room_size,0,0), vec3(0,0,2*room_size), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+    // Ceiling
+    if (hit_quad(vec3(-room_size,room_size,-room_size), vec3(2*room_size,0,0), vec3(0,0,2*room_size), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+    
+    // PKRTX Logo on Roof
+    if (hit_quad(vec3(7.5, 8.01, -1.5), vec3(-15.0, 0, 0), vec3(0, 0, 3.0), ro, rd, t_min, closest_so_far, temp_rec, 30)) return true;
+
+    // Back Wall (Windowed)
+    if (hit_aabb(vec3(-8.0, 0.0, -8.1), vec3(8.0, 8.0, -7.9), ro, rd, t_min, closest_so_far)) {
+        // Bottom
+        if (hit_quad(vec3(-8,0,-8), vec3(0,1.5,0), vec3(16,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Top
+        if (hit_quad(vec3(-8,6.5,-8), vec3(0,1.5,0), vec3(16,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Left Pillar
+        if (hit_quad(vec3(-8,1.5,-8), vec3(0,5,0), vec3(2,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Right Pillar
+        if (hit_quad(vec3(6,1.5,-8), vec3(0,5,0), vec3(2,0,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Glass
+        if (hit_quad(vec3(-6,1.5,-8), vec3(0,5,0), vec3(12,0,0), ro, rd, t_min, closest_so_far, temp_rec, 25)) return true;
+    }
+
+    // Left Wall (Solid - Wall Art)
+    if (hit_quad(vec3(-room_size,0,-room_size), vec3(0,room_size,0), vec3(0,0,2*room_size), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+    
+    // Right Wall (Windowed)
+    if (hit_aabb(vec3(7.9, 0.0, -8.0), vec3(8.1, 8.0, 8.0), ro, rd, t_min, closest_so_far)) {
+        // Bottom
+        if (hit_quad(vec3(8,0,-8), vec3(0,1.5,0), vec3(0,0,16), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Top
+        if (hit_quad(vec3(8,6.5,-8), vec3(0,1.5,0), vec3(0,0,16), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Back Pillar
+        if (hit_quad(vec3(8,1.5,-8), vec3(0,5,0), vec3(0,0,2), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Front Pillar
+        if (hit_quad(vec3(8,1.5,6), vec3(0,5,0), vec3(0,0,2), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Glass
+        if (hit_quad(vec3(8,1.5,-6), vec3(0,5,0), vec3(0,0,12), ro, rd, t_min, closest_so_far, temp_rec, 25)) return true;
+    }
+    
+    // Front Wall (Windowed)
+    if (hit_aabb(vec3(-8.0, 0.0, 7.9), vec3(8.0, 8.0, 8.1), ro, rd, t_min, closest_so_far)) {
+        // Bottom
+        if (hit_quad(vec3(-8,0,8), vec3(16,0,0), vec3(0,1.5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Top
+        if (hit_quad(vec3(-8,6.5,8), vec3(16,0,0), vec3(0,1.5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Left Pillar
+        if (hit_quad(vec3(-8,1.5,8), vec3(2,0,0), vec3(0,5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Right Pillar
+        if (hit_quad(vec3(6,1.5,8), vec3(2,0,0), vec3(0,5,0), ro, rd, t_min, closest_so_far, temp_rec, 0)) return true;
+        // Glass
+        if (hit_quad(vec3(-6,1.5,8), vec3(12,0,0), vec3(0,5,0), ro, rd, t_min, closest_so_far, temp_rec, 25)) return true;
+    }
+
+    // Lights
+    // LED Strip 1 (Material 1)
+    if (hit_quad(vec3(-6.0, room_size-0.05, -3.0), vec3(12.0,0,0), vec3(0,0,0.5), ro, rd, t_min, closest_so_far, temp_rec, 1)) return true;
+    // LED Strip 2 (Material 2)
+    if (hit_quad(vec3(-6.0, room_size-0.05, 3.0), vec3(12.0,0,0), vec3(0,0,0.5), ro, rd, t_min, closest_so_far, temp_rec, 2)) return true;
+
+    // Objects
+    
+    // Desk (Material 4) - Group Bounding Box Check
+    if (hit_aabb(vec3(-2.0, 0.0, 1.0), vec3(2.0, 1.25, 3.0), ro, rd, t_min, closest_so_far)) {
+        // Tabletop: Center(0, 1.2, 2.0), Size(4.0, 0.1, 2.0)
+        if (hit_box(vec3(-2.0, 1.15, 1.0), vec3(2.0, 1.25, 3.0), ro, rd, t_min, closest_so_far, temp_rec, 4)) return true;
+        // Legs
+        if (hit_box(vec3(-1.9, 0.0, 1.1), vec3(-1.7, 1.15, 1.3), ro, rd, t_min, closest_so_far, temp_rec, 4)) return true;
+        if (hit_box(vec3(1.7, 0.0, 1.1), vec3(1.9, 1.15, 1.3), ro, rd, t_min, closest_so_far, temp_rec, 4)) return true;
+        if (hit_box(vec3(-1.9, 0.0, 2.7), vec3(-1.7, 1.15, 2.9), ro, rd, t_min, closest_so_far, temp_rec, 4)) return true;
+        if (hit_box(vec3(1.7, 0.0, 2.7), vec3(1.9, 1.15, 2.9), ro, rd, t_min, closest_so_far, temp_rec, 4)) return true;
+    }
+    
+    // Chair (Material 5) - Group Bounding Box Check
+    if (hit_aabb(vec3(-0.5, 0.0, -0.5), vec3(0.5, 1.5, 0.5), ro, rd, t_min, closest_so_far)) {
+        // Seat: Center(0, 0.7, 0.0), Size(1.0, 0.1, 1.0)
+        if (hit_box(vec3(-0.5, 0.65, -0.5), vec3(0.5, 0.75, 0.5), ro, rd, t_min, closest_so_far, temp_rec, 5)) return true;
+        // Backrest
+        if (hit_box(vec3(-0.5, 0.75, -0.5), vec3(0.5, 1.5, -0.4), ro, rd, t_min, closest_so_far, temp_rec, 5)) return true;
+        // Legs
+        if (hit_box(vec3(-0.45, 0.0, -0.45), vec3(-0.35, 0.65, -0.35), ro, rd, t_min, closest_so_far, temp_rec, 5)) return true;
+        if (hit_box(vec3(0.35, 0.0, -0.45), vec3(0.45, 0.65, -0.35), ro, rd, t_min, closest_so_far, temp_rec, 5)) return true;
+        if (hit_box(vec3(-0.45, 0.0, 0.35), vec3(-0.35, 0.65, 0.45), ro, rd, t_min, closest_so_far, temp_rec, 5)) return true;
+        if (hit_box(vec3(0.35, 0.0, 0.35), vec3(0.45, 0.65, 0.45), ro, rd, t_min, closest_so_far, temp_rec, 5)) return true;
+    }
+    
+    // Water Bottle (Material 6 Body, 7 Cap)
+    // On Desk at y=1.25. Radius 0.1, Height 0.4
+    if (hit_cylinder(vec3(1.2, 0.0, 2.0), 0.1, 1.25, 1.65, ro, rd, t_min, closest_so_far, temp_rec, 6)) return true;
+    // Cap
+    if (hit_cylinder(vec3(1.2, 0.0, 2.0), 0.03, 1.65, 1.7, ro, rd, t_min, closest_so_far, temp_rec, 7)) return true;
+
+    // Computer Setup - Group Bounding Box Check
+    if (hit_aabb(vec3(-2.0, 1.2, 1.5), vec3(1.0, 2.2, 3.0), ro, rd, t_min, closest_so_far)) {
+        // Monitor Stand (Material 13)
+        if (hit_box(vec3(-0.15, 1.25, 2.6), vec3(0.15, 1.5, 2.7), ro, rd, t_min, closest_so_far, temp_rec, 13)) return true;
+        // Monitor Panel (Material 13)
+        if (hit_box(vec3(-0.8, 1.5, 2.65), vec3(0.8, 2.1, 2.75), ro, rd, t_min, closest_so_far, temp_rec, 13)) return true;
+        // Monitor Screen (Material 10 - Neon City)
+        // Quad facing -Z (towards camera)
+        if (hit_quad(vec3(-0.75, 1.55, 2.64), vec3(1.5, 0, 0), vec3(0, 0.5, 0), ro, rd, t_min, closest_so_far, temp_rec, 10)) return true;
+        
+        // PC Case (Material 13)
+        if (hit_box(vec3(-1.8, 1.25, 2.2), vec3(-1.3, 1.85, 2.8), ro, rd, t_min, closest_so_far, temp_rec, 13)) return true;
+        // PC Power Button (Material 1 - Green LED)
+        if (hit_sphere(vec3(-1.55, 1.75, 2.19), 0.02, ro, rd, t_min, closest_so_far, temp_rec, 1)) return true;
+
+        // Keyboard (Material 13)
+        if (hit_box(vec3(-0.6, 1.25, 1.8), vec3(0.6, 1.28, 2.2), ro, rd, t_min, closest_so_far, temp_rec, 13)) return true;
+        
+        // Keys (Material 14)
+        // Main Block Rows
+        if (hit_box(vec3(-0.55, 1.28, 1.85), vec3(0.25, 1.30, 1.91), ro, rd, t_min, closest_so_far, temp_rec, 14)) return true;
+        if (hit_box(vec3(-0.55, 1.28, 1.93), vec3(0.25, 1.30, 1.99), ro, rd, t_min, closest_so_far, temp_rec, 14)) return true;
+        if (hit_box(vec3(-0.55, 1.28, 2.01), vec3(0.25, 1.30, 2.07), ro, rd, t_min, closest_so_far, temp_rec, 14)) return true;
+        if (hit_box(vec3(-0.55, 1.28, 2.09), vec3(0.25, 1.30, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 14)) return true;
+        // Numpad/Nav Block
+        if (hit_box(vec3(0.3, 1.28, 1.85), vec3(0.55, 1.30, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 14)) return true;
+
+        // Mouse (Material 22 Body, 23 Wheel)
+        // Body: Rounded feel by using a main box
+        if (hit_box(vec3(0.7, 1.25, 1.9), vec3(0.9, 1.29, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 22)) return true;
+        // Scroll Wheel
+        if (hit_box(vec3(0.78, 1.28, 1.92), vec3(0.82, 1.30, 1.98), ro, rd, t_min, closest_so_far, temp_rec, 23)) return true;
+
+        // Books Stack (Materials 18, 19, 20)
+        // Position: Left of keyboard, x approx -1.5
+        // Book 1 (Blue)
+        if (hit_box(vec3(-1.2, 1.25, 1.8), vec3(-0.8, 1.29, 2.2), ro, rd, t_min, closest_so_far, temp_rec, 18)) return true;
+        // Book 2 (Green) - slightly offset
+        if (hit_box(vec3(-1.22, 1.29, 1.82), vec3(-0.82, 1.33, 2.18), ro, rd, t_min, closest_so_far, temp_rec, 19)) return true;
+        // Book 3 (Red) - slightly offset other way
+        if (hit_box(vec3(-1.18, 1.33, 1.85), vec3(-0.78, 1.37, 2.15), ro, rd, t_min, closest_so_far, temp_rec, 20)) return true;
+        
+        // Symbol on top book (Gold - Material 21)
+        // Simple geometric symbol: A small cylinder (coin/medallion)
+        if (hit_cylinder(vec3(-0.98, 1.37, 2.0), 0.08, 1.37, 1.38, ro, rd, t_min, closest_so_far, temp_rec, 21)) return true;
+    }
+
+    // Wall Art
+    
+    // Left Wall: Neon Wave Slats (Material 15)
+    // Bounding Box for the art piece
+    if (hit_aabb(vec3(-8.0, 2.0, -2.5), vec3(-7.0, 4.5, 2.5), ro, rd, t_min, closest_so_far)) {
+        // Optimized: 15 Slats along Z, split into 4 segments along Y (was 8)
+        for(int i=0; i<15; i++) {
+            float z_center = -2.0 + float(i) * 0.3;
+            for(int j=0; j<4; j++) {
+                float y_bottom = 2.0 + float(j) * 0.6;
+                float y_top = y_bottom + 0.55;
+                
+                // Calculate wave depth
+                float wave = sin(z_center * 2.0 + y_bottom * 3.0) * 0.3 + 
+                             sin(z_center * 5.0 - y_bottom * 2.0) * 0.1 + 0.4;
+                
+                float x_depth = -7.95 + wave;
+                
+                if (hit_box(vec3(-8.0, y_bottom, z_center), vec3(x_depth, y_top, z_center + 0.2), ro, rd, t_min, closest_so_far, temp_rec, 15)) return true;
+            }
+        }
+    }
+
+    // New Spheres in Corners
+    // Front Left: Neon Orange
+    if (hit_sphere(vec3(-6.0, 1.0, 6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 17)) return true;
+    // Front Right: Poster Texture
+    if (hit_sphere(vec3(6.0, 1.0, 6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 10)) return true;
+    // Back Left: Fluid Art
+    if (hit_sphere(vec3(-6.0, 1.0, -6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 16)) return true;
+    // Back Right: Checkerboard
+    if (hit_sphere(vec3(6.0, 1.0, -6.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 24)) return true;
+
+    // CSG Sculptures (4 Corners)
+    // Bounding Box Radius ~1.2
+    
+    // 1. Front Left (-5, 6.5, 5)
+    if (hit_aabb(vec3(-6.2, 5.3, 3.8), vec3(-3.8, 7.7, 6.2), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(-5.0, 6.5, 5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) return true;
+    }
+    // 2. Front Right (5, 6.5, 5)
+    if (hit_aabb(vec3(3.8, 5.3, 3.8), vec3(6.2, 7.7, 6.2), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(5.0, 6.5, 5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) return true;
+    }
+    // 3. Back Left (-5, 6.5, -5)
+    if (hit_aabb(vec3(-6.2, 5.3, -6.2), vec3(-3.8, 7.7, -3.8), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(-5.0, 6.5, -5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) return true;
+    }
+    // 4. Back Right (5, 6.5, -5)
+    if (hit_aabb(vec3(3.8, 5.3, -6.2), vec3(6.2, 7.7, -3.8), ro, rd, t_min, closest_so_far)) {
+        if (hit_csg(vec3(5.0, 6.5, -5.0), ro, rd, t_min, closest_so_far, temp_rec, 21)) return true;
+    }
+
+    // Metallic Balls in Open Space
+    // Left: Gold
+    if (hit_sphere(vec3(-2.5, 1.0, -1.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 21)) return true;
+    // Right: Silver
+    if (hit_sphere(vec3(2.5, 1.0, -1.0), 1.0, ro, rd, t_min, closest_so_far, temp_rec, 27)) return true;
+
+    // Test Triangle (Neon Pink)
+    if (hit_triangle(vec3(2.0, 2.5, -1.0), vec3(3.0, 2.5, -1.0), vec3(2.5, 3.5, -1.0), ro, rd, t_min, closest_so_far, temp_rec, 15)) return true;
+   
+    return false;
+}
+
+// New function: Calculate direct lighting
+vec3 sample_lights(vec3 p, vec3 n) {
+    vec3 light_color = vec3(0.0);
+    
+    // Pick one random light to sample (7 lights total: 3 Quads + 4 Sculptures)
+    int light_idx = int(rand() * 7.0); 
+    if (light_idx > 6) light_idx = 6;
+    
+    if (light_idx < 3) {
+        // Quad Lights (Strips + Window)
+        QuadLight light = get_light(light_idx);
+        
+        // Random point on light
+        vec3 lp = light.Q + light.u * rand() + light.v * rand();
+        vec3 to_light = lp - p;
+        float dist_sq = dot(to_light, to_light);
+        float dist = sqrt(dist_sq);
+        vec3 L = to_light / dist;
+        
+        float n_dot_l = dot(n, L);
+        float ln_dot_l = dot(light.normal, -L);
+        
+        if (n_dot_l > 0.0 && ln_dot_l > 0.0) {
+            if (!hit_world_shadow(p + n * 1e-3, L, 0.001, dist - 0.002)) {
+                float pdf = 1.0 / (7.0 * light.area); // 1/7 probability
+                float geometry = (n_dot_l * ln_dot_l) / dist_sq;
+                light_color = light.emission * geometry * (1.0 / PI) * light.area * 7.0; 
+            }
+        }
+    } else {
+        // Sculpture Lights (Approximated as Spheres)
+        vec3 center;
+        if (light_idx == 3) center = vec3(-5.0, 6.5, 5.0);
+        else if (light_idx == 4) center = vec3(5.0, 6.5, 5.0);
+        else if (light_idx == 5) center = vec3(-5.0, 6.5, -5.0);
+        else center = vec3(5.0, 6.5, -5.0);
+        
+        float radius = 0.8; // Approximate size of the glowing core
+        vec3 emission = vec3(20.0, 2.0, 40.0); // Neon Purple
+        
+        // Sample point on sphere
+        vec3 random_dir = random_unit_vector();
+        vec3 lp = center + random_dir * radius;
+        vec3 to_light = lp - p;
+        float dist_sq = dot(to_light, to_light);
+        float dist = sqrt(dist_sq);
+        vec3 L = to_light / dist;
+        vec3 ln = normalize(lp - center); // Normal at light surface
+        
+        float n_dot_l = dot(n, L);
+        float ln_dot_l = dot(ln, -L); // Cosine at light source
+        
+        if (n_dot_l > 0.0) { // Sphere emits in all directions, so we don't strictly need ln_dot_l > 0 check for emission, but for visibility yes.
+            if (!hit_world_shadow(p + n * 1e-3, L, 0.001, dist - 0.002)) {
+                float area = 4.0 * PI * radius * radius;
+                float geometry = n_dot_l / dist_sq; // For sphere light, we often simplify geometry term
+                // Correct Monte Carlo for sphere light is complex, but treating as small area light:
+                // PDF = 1 / (7 * Area)
+                // Contribution = Emission * Geometry * Area * 7
+                light_color = emission * geometry * (1.0 / PI) * area * 7.0;
+            }
+        }
+    }
+    
+    return light_color;
+}   
+
+// Scatter Functions
+bool scatter(inout vec3 ro, inout vec3 rd, inout Spectrum attenuation, HitRecord rec) {
+    Material m = get_material(rec.mat_idx);
+    
+    // PKRTX Logo Logic (Only for non-emissive part, emissive handled in loop)
+    if (rec.mat_idx == 30) {
+        float mask = get_pkrtx_mask(rec.uv);
+        if (mask > 0.5) {
+            // Should have been caught by emission loop, but just in case
+            m.albedo = vec3(10.0, 10.0, 10.0); 
+            m.type = MAT_DIFFUSE_LIGHT; 
+        } else {
+            m.albedo = vec3(0.05, 0.05, 0.05); // Dark Roof
+            m.type = MAT_LAMBERTIAN;
+        }
+    }
+    
+    if (rec.mat_idx == 10) {
+        vec2 uv = rec.uv;
+        // Sample texture
+        vec3 texColor = texture(posterTex, uv).rgb;
+        m.albedo = texColor; 
+    }
+
+    // Procedural Fluid Art (Material 16)
+    if (rec.mat_idx == 16) {
+        vec3 p = rec.p * 1.5; // Scale coordinate
+        // Domain warping for fluid look
+        float n = fbm(p + fbm(p + fbm(p))); 
+        
+        // Palette: Black, Gold, White, Blue
+        vec3 col = mix(vec3(0.02, 0.02, 0.05), vec3(0.1, 0.1, 0.4), n); // Dark Blue/Black base
+        col = mix(col, vec3(0.8, 0.6, 0.2), smoothstep(0.3, 0.5, n)); // Gold veins
+        col = mix(col, vec3(0.95), smoothstep(0.6, 0.8, n)); // White highlights
+        
+        m.albedo = col;
+        m.type = MAT_LAMBERTIAN; // Make it a painting (diffuse)
+        // Optional: Make it slightly glossy
+        // m.type = MAT_METAL; m.fuzz = 0.4;
+    }
+    
+    Spectrum albedo_spec = spec_from_rgb(m.albedo);
+
+    if (m.type == MAT_LAMBERTIAN || m.type == MAT_CHECKER) {
+        if (m.type == MAT_CHECKER) {
+            float sines = sin(10.0*rec.p.x)*sin(10.0*rec.p.y)*sin(10.0*rec.p.z);
+            if (sines < 0.0) albedo_spec = spec_from_rgb(vec3(0.2, 0.3, 0.1));
+            else albedo_spec = spec_from_rgb(vec3(0.9, 0.9, 0.9));
+        }
+
+        vec3 scatter_direction = rec.normal + random_unit_vector();
+        if (abs(scatter_direction.x) < 1e-8 && abs(scatter_direction.y) < 1e-8 && abs(scatter_direction.z) < 1e-8)
+            scatter_direction = rec.normal;
+        ro = rec.p;
+        rd = normalize(scatter_direction);
+        attenuation = albedo_spec;
+        return true;
+    } else if (m.type == MAT_METAL) {
+        vec3 reflected = reflect(normalize(rd), rec.normal);
+        ro = rec.p;
+        rd = normalize(reflected + m.fuzz * random_in_unit_sphere());
+        attenuation = albedo_spec;
+        return (dot(rd, rec.normal) > 0.0);
+    } else if (m.type == MAT_DIELECTRIC) {
+        attenuation = spec_const(1.0);
+
+        // FIX: Thin Glass Logic for Windows (Material 25)
+        // Prevents "fisheye" distortion on single-quad windows by disabling refraction bending.
+        if (rec.mat_idx == 25) {
+            vec3 unit_direction = normalize(rd);
+            float cos_theta = min(dot(-unit_direction, rec.normal), 1.0);
+            
+            // Schlick approximation for Glass (IOR 1.5)
+            float r0 = 0.04; 
+            float reflectance = r0 + (1.0 - r0) * pow((1.0 - cos_theta), 5.0);
+            
+            if (reflectance > rand()) {
+                vec3 reflected = reflect(unit_direction, rec.normal);
+                ro = rec.p;
+                rd = normalize(reflected);
+            } else {
+                // Pass through without bending
+                ro = rec.p + unit_direction * 0.001; // Push forward slightly
+                rd = unit_direction; 
+            }
+            return true;
+        }
+
+        float refraction_ratio = rec.front_face ? (1.0 / m.ref_idx) : m.ref_idx;
+        vec3 unit_direction = normalize(rd);
+        
+        float cos_theta = min(dot(-unit_direction, rec.normal), 1.0);
+        float sin_theta = sqrt(1.0 - cos_theta*cos_theta);
+        
+        bool cannot_refract = refraction_ratio * sin_theta > 1.0;
+        vec3 direction;
+        
+        // Schlick approximation
+        float r0 = (1.0 - refraction_ratio) / (1.0 + refraction_ratio);
+        r0 = r0*r0;
+        float reflectance = r0 + (1.0 - r0) * pow((1.0 - cos_theta), 5.0);
+        
+        if (cannot_refract || reflectance > rand())
+            direction = reflect(unit_direction, rec.normal);
+        else
+            direction = refract(unit_direction, rec.normal, refraction_ratio);
+            
+        ro = rec.p;
+        rd = normalize(direction);
+        return true;
+    }
+    return false;
+}
+
+Spectrum ray_color_iterative(vec3 ro, vec3 rd) {
+    vec3 cur_ro = ro;
+    vec3 cur_rd = rd;
+    Spectrum cur_attenuation = spec_const(1.0);
+    Spectrum accumulated_color = spec_zero();
+    bool specular_bounce = true; // First ray is effectively specular (we want to see lights directly)
+    
+    for (int i = 0; i < 4; i++) { // Max depth loop
+        if (i >= g_max_bounces) break; // Dynamic depth cutoff
+
+        HitRecord rec;
+        if (hit_world(cur_ro, cur_rd, 0.001, INF, rec)) {
+            Material m = get_material(rec.mat_idx);
+            
+            // PKRTX Logo Override (Must happen before emission check)
+            if (rec.mat_idx == 30) {
+                float mask = get_pkrtx_mask(rec.uv);
+                if (mask > 0.5) {
+                    m.albedo = vec3(10.0, 10.0, 10.0); // Bright White Emission
+                    m.type = MAT_DIFFUSE_LIGHT; 
+                } else {
+                    m.albedo = vec3(0.05, 0.05, 0.05); // Dark Roof
+                    m.type = MAT_LAMBERTIAN;
+                }
+            }
+
+            Spectrum albedo_spec = spec_from_rgb(m.albedo);
+            
+            // Emission
+            if (m.type == MAT_DIFFUSE_LIGHT) {
+                if (specular_bounce) {
+                    accumulated_color = spec_add(accumulated_color, spec_mul(albedo_spec, cur_attenuation));
+                }
+                break; // Lights don't scatter
+            }
+
+            if (m.type == MAT_TEXTURED_MONITOR) {
+                vec3 texColor = texture(monitorTex, rec.uv).rgb;
+                Spectrum texSpec = spec_from_rgb(texColor * 5.0); // Boost brightness
+                if (specular_bounce) {
+                    accumulated_color = spec_add(accumulated_color, spec_mul(texSpec, cur_attenuation));
+                }
+                break; // Lights don't scatter
+            }
+            
+            if (m.type == MAT_LAMBERTIAN) {
+                // Next Event Estimation (Direct Lighting)
+                vec3 direct_light_rgb = sample_lights(rec.p, rec.normal);
+                Spectrum direct_light = spec_from_rgb(direct_light_rgb);
+                
+                // accumulated_color += direct_light * m.albedo * cur_attenuation;
+                Spectrum contribution = spec_mul(direct_light, albedo_spec);
+                contribution = spec_mul(contribution, cur_attenuation);
+                accumulated_color = spec_add(accumulated_color, contribution);
+                
+                specular_bounce = false; // Next bounce is diffuse
+            } else {
+                specular_bounce = true; // Mirror/Glass/etc are specular
+            }
+            
+            Spectrum attenuation;
+            if (scatter(cur_ro, cur_rd, attenuation, rec)) {
+                cur_attenuation = spec_mul(cur_attenuation, attenuation);
+                
+                // Russian Roulette Optimization
+                if (i > 1) { // Start after 2 bounces
+                    float p = spec_max(cur_attenuation);
+                    if (rand() > p) break;
+                    cur_attenuation = spec_scale(cur_attenuation, 1.0 / p);
+                }
+            } else {
+                break; // Absorbed
+            }
+        } else {
+            // Sky (Background)
+            vec3 unit_direction = normalize(cur_rd);
+            float phi = atan(unit_direction.z, unit_direction.x);
+            float theta = asin(unit_direction.y);
+            vec2 uv = vec2(1.0 - (phi + PI) / (2.0 * PI), 1.0 - (theta + PI / 2.0) / PI);
+            
+            vec3 envColor = texture(posterTex, uv).rgb;
+            Spectrum envSpec = spec_from_rgb(envColor);
+            accumulated_color = spec_add(accumulated_color, spec_mul(envSpec, cur_attenuation));
+            break;
+        }
+    }
+    return accumulated_color;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy) + ivec2(pc.offset_x, pc.offset_y);
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    // Dynamic Level of Detail (LOD)
+    // If sample count is low (moving), reduce quality to maintain FPS
+    if (pc.sample_count <= 6) {
+        // g_max_bounces = 2; // Disabled to prevent darkening during movement
+        g_csg_steps = 32;  // Faster ray marching
+    }
+
+    // Init RNG
+    seed = pcg_hash(uint(gid.y * pc.width + gid.x) + uint(pc.cam_origin.x * 1000.0) + uint(pc.frame_count * 12345)); 
+
+    // Camera
+    vec3 ro = pc.cam_origin.xyz;
+    vec3 lookat = pc.cam_lookat.xyz;
+    
+    float defocus_angle = 0.0; // Set > 0 for Depth of Field
+    float focus_dist = length(lookat - ro);
+    
+    vec3 w = normalize(ro - lookat);
+    vec3 u = normalize(cross(vec3(0.0,1.0,0.0), w));
+    vec3 v = cross(w, u);
+
+    float aspect = float(pc.width) / float(pc.height);
+    float theta = radians(pc.cam_vfov_deg);
+    float h = tan(theta * 0.5);
+    float viewport_h = 2.0 * h * focus_dist;
+    float viewport_w = viewport_h * aspect;
+
+    vec3 viewport_u = viewport_w * u;
+    vec3 viewport_v = viewport_h * (-v);
+    vec3 viewport_ul = ro - (focus_dist * w) - viewport_u * 0.5 - viewport_v * 0.5;
+    
+    vec3 pixel_delta_u = viewport_u / float(pc.width);
+    vec3 pixel_delta_v = viewport_v / float(pc.height);
+    vec3 pixel00 = viewport_ul + 0.5 * (pixel_delta_u + pixel_delta_v);
+
+    // Defocus disk basis vectors
+    float defocus_radius = focus_dist * tan(radians(defocus_angle / 2.0));
+    vec3 defocus_disk_u = u * defocus_radius;
+    vec3 defocus_disk_v = v * defocus_radius;
+
+    vec3 pixel_center = pixel00 + float(gid.x) * pixel_delta_u + float(gid.y) * pixel_delta_v;
+    
+    // Multi-sample per pixel (simple loop)
+    Spectrum color_accum = spec_zero();
+    int samples = pc.sample_count;
+    if (samples <= 0) samples = 4; // Default fallback
+    
+    for (int s = 0; s < samples; s++) {
+        vec3 pixel_sample = pixel_center + (rand()-0.5)*pixel_delta_u + (rand()-0.5)*pixel_delta_v;
+        
+        vec3 ray_origin = ro;
+        if (defocus_angle > 0.0) {
+            vec3 p = random_in_unit_disk();
+            ray_origin = ro + (defocus_disk_u * p.x) + (defocus_disk_v * p.y);
+        }
+        
+        vec3 rd = normalize(pixel_sample - ray_origin);
+        color_accum = spec_add(color_accum, ray_color_iterative(ray_origin, rd));
+    }
+    
+    color_accum = spec_scale(color_accum, 1.0 / float(samples));
+    
+    vec3 col = spec_to_rgb(color_accum);
+    
+    // GPU Accumulation
+    uint pixel_idx = gid.y * pc.width + gid.x;
+    vec4 prev_accum = vec4(0.0);
+    
+    // If frame_count > 0, read previous. If 0, reset.
+    // Note: frame_count is incremented by host. 0 is first frame.
+    if (pc.frame_count > 0) {
+        prev_accum = accum[pixel_idx];
+    }
+    
+    vec4 current_accum = prev_accum + vec4(col, 1.0);
+    accum[pixel_idx] = current_accum;
+    
+    // Average
+    col = current_accum.rgb / current_accum.w;
+
+    // Gamma correction
+    col = sqrt(max(col, vec3(0.0)));
+
+    uvec3 rgb8 = uvec3(clamp(col, 0.0, 0.999) * 255.0 + 0.5);
+    uint packed = (uint(rgb8.r)) | (uint(rgb8.g) << 8) | (uint(rgb8.b) << 16) | (255u << 24);
+    
+    pixels[pixel_idx] = packed;
+}

@@ -1,0 +1,9 @@
+{
+    "files.associations": {
+        "*.legv8asm": "LEGv8",
+        "algorithm": "cpp",
+        "utility": "cpp",
+        "*.rh": "cpp",
+        "vector": "cpp"
+    }
+}

@@ -1,0 +1,109 @@
+Project Update Log
+Period: August 25, 2025 - December 11, 2025
+
+December 10, 2025
+Major Core Engine Update & Refactoring
+- Advanced Ray Tracing Features: Integrated comprehensive updates to the core ray tracing engine (path_tracing.h), aligning with "Ray Tracing: The Next Week" features.
+- Acceleration Structures: Finalized bvh.h (Bounding Volume Hierarchy) and aabb.h optimizations for O(log n) intersection testing.
+- Material System Overhaul: Refactored material.h to support a unified scattering interface. Updated hittable.h and hittable_list.h to handle new material pointers.
+- Geometry & Primitives: Enhanced support for quads (quad.h), triangles (triangle.h), spheres (sphere.h, moving_sphere.h), cylinders (cylinder.h), quadrics (quadric.h), and procedural volumes (constant_medium.h).
+- Textures & Noise: Updated texture system (texture.h, image_texture.h, checker_texture.h, cube_map.h) and Perlin noise generation (perlin.h).
+- Spectral Rendering: Updates to spectrum.h and color.h to support 12-sample spectral color simulation.
+- Utilities: Added interval.h for robust range checking and updated supportheader.h for common includes.
+- Interactive Display: Refined the Win32 windowing logic in gl_shader_display_win32.cpp and gl_shader_display.h, and updated the entry point in main.cpp.
+
+December 08, 2025
+Vulkan Compute Shader Update
+- Spectral Rendering Logic: Modified resources/shaders/raytrace.comp to implement the 12-sample spectrum loop (360nm to 720nm) on the GPU.
+- Shader Optimization: Reduced register pressure in the main path tracing loop.
+
+December 07, 2025
+Vulkan Backend Improvements
+- Ray Tracer Context: Updated src/vk_raytracer.cpp and src/vk_raytracer.h to handle dynamic resizing of accumulation buffers.
+- Memory Management: Implemented a robust memory allocator for Vulkan buffers and images.
+
+December 06, 2025
+Asset Integration
+- Added resources/models/simple_cube.obj to validate the new OBJ loader against simple geometry.
+
+December 04, 2025
+Environment Assets
+- Added resources/field-with-purple-clouds.jpg for testing high-dynamic-range (HDR) environment mapping.
+
+December 03, 2025
+Build System Update
+- Modified CMakeLists.txt to link against the Vulkan SDK and configure shader compilation targets.
+
+December 02, 2025
+Shader Testing
+- Created resources/shaders/testing.fs and resources/shaders/testing.vs to debug the rasterization pipeline used for the UI overlay.
+- Updated VS Code settings for GLSL linting.
+
+November 25, 2025
+Vulkan Integration Start
+- Initial Port: Began porting the CPU ray tracing logic to GLSL compute shaders.
+- Pipeline Setup: Established the basic Vulkan compute pipeline and descriptor sets.
+
+November 18, 2025
+Monte Carlo Integration
+- Importance Sampling: Implemented Probability Density Functions (PDFs) in pdf.h to reduce noise.
+- Light Sampling: Added explicit sampling of light sources (quads and spheres) to speed up convergence.
+
+November 13, 2025
+Texture Assets
+- Added resources/NeonCity.png to test emissive material mapping and light emission from textures.
+
+November 10, 2025
+Volume Rendering
+- Constant Medium: Implemented constant_medium.h to simulate fog and smoke using ray marching through boundaries.
+- Isotropic Materials: Added isotropic scattering functions for volumetric media.
+
+November 04, 2025
+Image Loading Support
+- STB Image Integration: Integrated stb_image.h and stb_implementation.cpp.
+- Texture Mapping: Implemented image_texture.h to map UV coordinates to sphere and quad primitives.
+- Added resources/earthmap.jpg for testing spherical mapping.
+
+October 28, 2025
+Procedural Textures
+- Perlin Noise: Implemented perlin.h with trilinear interpolation and Hermitian smoothing.
+- Marble Texture: Created noise-based textures to simulate marble and turbulence effects.
+
+October 20, 2025
+Model Loading
+- OBJ Loader: Implemented obj_loader.h to parse standard .obj files.
+- Added resources/cube.obj as the first test mesh.
+- Triangle Primitives: Added triangle.h to handle mesh data.
+
+October 15, 2025
+Acceleration Structures
+- BVH Implementation: Implemented Bounding Volume Hierarchies in bvh.h to split primitives into tree nodes.
+- AABB: Added Axis-Aligned Bounding Box calculations in aabb.h.
+- Performance: Rendering time for complex scenes reduced from O(N) to O(log N).
+
+October 05, 2025
+Camera Features
+- Defocus Blur: Implemented depth of field using a thin lens approximation in camera.h.
+- Motion Blur: Added time variables to ray.h and moving_sphere.h to simulate motion blur during the shutter open period.
+
+September 25, 2025
+Advanced Materials
+- Dielectrics: Implemented glass and water materials in material.h using Snell's Law and Schlick's approximation for reflectance.
+- Refraction: Added support for internal reflection and refraction rays.
+
+September 15, 2025
+Metal & Reflection
+- Metal Material: Added metallic surface support with adjustable fuzziness/roughness.
+- Scattering: Implemented ray reflection logic for specular surfaces.
+
+September 05, 2025
+Core Renderer Basics
+- Antialiasing: Implemented multi-sampling per pixel to reduce jagged edges.
+- Diffuse Materials: Added Lambertian diffuse shading using random unit vector scattering.
+- Gamma Correction: Added square-root gamma correction for accurate color output.
+
+August 25, 2025
+Project Inception
+- Initial Setup: Created the project structure and build scripts.
+- Basic Ray Tracer: Implemented vec3 class, ray class, and basic sphere intersection.
+- Output: Successfully rendered a gradient background and a simple red sphere to a PPM image file.
