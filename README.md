@@ -1,4 +1,5 @@
 PrakeerthRTX - The Hybrid CPU/GPU Path Tracer
+
 Coded by: Prakeerth Regunath
 
 A high-performance, dual-mode rendering engine capable of both Real-Time GPU Path Tracing (via Vulkan Compute) and High-Fidelity CPU Rendering.
